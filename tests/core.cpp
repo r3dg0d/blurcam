@@ -240,7 +240,8 @@ int main() {
     Config config;
     apply_preset(config, "max-privacy");
     expect(config.privacy_failsafe && config.effects[0] == "censor", "Privacy preset");
-    expect(config.metadata == "drop" && config.audio == "drop", "Privacy preset drops source tags and audio");
+    expect(config.metadata == "drop" && config.audio == "drop",
+           "Privacy preset drops source tags and audio");
     config.confidence = 2;
     bool rejected = false;
     try {

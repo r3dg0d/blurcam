@@ -174,24 +174,25 @@ void save_config(const Config &c, const std::filesystem::path &p) {
   toml::array effects;
   for (auto &e : c.effects)
     effects.push_back(e);
-  toml::table t{{"effects", toml::table{{"stack", effects},
-                                        {"mask", c.mask},
-                                        {"blur_radius", c.blur_radius},
-                                        {"blur_type", c.blur_type},
-                                        {"pixel_size", c.pixel_size},
-                                        {"image", c.image},
-                                        {"seed", c.seed}}},
-                {"detection", toml::table{{"confidence", c.confidence},
-                                          {"interval", c.detection_interval},
-                                          {"size", c.detector_size},
-                                          {"max_faces", c.max_faces}}},
-                {"tracking", toml::table{{"smoothing", c.smoothing},
-                                         {"padding", c.padding},
-                                         {"privacy_failsafe", c.privacy_failsafe},
-                                         {"failsafe_mode", c.failsafe_mode}}},
-                {"camera", toml::table{{"width", c.width}, {"height", c.height}, {"fps", c.fps}}},
-                {"compute", toml::table{{"backend", c.acceleration}, {"threads", c.threads}}},
-                {"output", toml::table{{"codec", c.codec}, {"audio", c.audio}, {"metadata", c.metadata}}}};
+  toml::table t{
+      {"effects", toml::table{{"stack", effects},
+                              {"mask", c.mask},
+                              {"blur_radius", c.blur_radius},
+                              {"blur_type", c.blur_type},
+                              {"pixel_size", c.pixel_size},
+                              {"image", c.image},
+                              {"seed", c.seed}}},
+      {"detection", toml::table{{"confidence", c.confidence},
+                                {"interval", c.detection_interval},
+                                {"size", c.detector_size},
+                                {"max_faces", c.max_faces}}},
+      {"tracking", toml::table{{"smoothing", c.smoothing},
+                               {"padding", c.padding},
+                               {"privacy_failsafe", c.privacy_failsafe},
+                               {"failsafe_mode", c.failsafe_mode}}},
+      {"camera", toml::table{{"width", c.width}, {"height", c.height}, {"fps", c.fps}}},
+      {"compute", toml::table{{"backend", c.acceleration}, {"threads", c.threads}}},
+      {"output", toml::table{{"codec", c.codec}, {"audio", c.audio}, {"metadata", c.metadata}}}};
   // Exclusive creation closes the check/open race, including symlinks.
   const auto text = [&] {
     std::ostringstream s;

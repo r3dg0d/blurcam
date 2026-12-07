@@ -16,8 +16,8 @@ extern "C" {
 #include <map>
 #include <mutex>
 #include <sys/stat.h>
-#include <unordered_set>
 #include <unistd.h>
+#include <unordered_set>
 namespace blurcam {
 volatile sig_atomic_t interrupted = 0;
 static void check_export_cancelled() {
@@ -143,7 +143,8 @@ Reader::Reader(const std::string &path, const Config &c, bool camera)
       s.turn = display_turn(data.data, data.size);
 #else
   size_t matrix_size = 0;
-  if (auto *matrix = av_stream_get_side_data(s.input->streams[s.video], AV_PKT_DATA_DISPLAYMATRIX, &matrix_size))
+  if (auto *matrix = av_stream_get_side_data(s.input->streams[s.video], AV_PKT_DATA_DISPLAYMATRIX,
+                                             &matrix_size))
     s.turn = display_turn(matrix, matrix_size);
 #endif
   const auto *dec = avcodec_find_decoder(params->codec_id);
@@ -239,7 +240,8 @@ bool Reader::next(VideoFrame &out, const std::function<void(const AVPacket *)> &
         if (s.packet->flags & AV_PKT_FLAG_CORRUPT)
           throw std::runtime_error("Read input: corrupt video packet");
         size_t matrix_size = 0;
-        const auto *matrix = av_packet_get_side_data(s.packet, AV_PKT_DATA_DISPLAYMATRIX, &matrix_size);
+        const auto *matrix =
+            av_packet_get_side_data(s.packet, AV_PKT_DATA_DISPLAYMATRIX, &matrix_size);
         check_display_turn(s.turn, matrix, matrix_size);
         check(avcodec_send_packet(s.decoder, s.packet), "Submit compressed frame");
         break;
@@ -432,7 +434,8 @@ Writer::Writer(const std::string &path, Reader &reader, const Config &c)
     s.mapping[int(i)] = audio->index;
   }
   if (c.metadata == "copy") {
-    check(av_dict_copy(&s.output->metadata, reader.format()->metadata, 0), "Copy source container tags");
+    check(av_dict_copy(&s.output->metadata, reader.format()->metadata, 0),
+          "Copy source container tags");
     check(av_dict_set(&s.output->metadata, "rotate", nullptr, 0), "Drop baked orientation tag");
   }
   if (s.stdout_output) {
@@ -506,7 +509,8 @@ void Writer::audio(const AVPacket *packet) {
   // The muxer can accept a corrupt packet without preserving the demuxer's
   // warning flag. Only copy audio when the input has not reported damage.
   if (packet->flags & AV_PKT_FLAG_CORRUPT)
-    throw std::runtime_error("Read input: corrupt audio packet; export cancelled (use --audio drop to omit audio)");
+    throw std::runtime_error(
+        "Read input: corrupt audio packet; export cancelled (use --audio drop to omit audio)");
   auto *p = av_packet_clone(packet);
   if (!p)
     throw std::bad_alloc();
@@ -562,7 +566,8 @@ void process_file(const std::string &input, const std::string &output, const Con
   if (!c.redaction_regions.empty() && output == "-")
     throw std::runtime_error("--redact-region requires a file output for atomic failure");
   if (privacy_audit && output == "-")
-    throw std::runtime_error("--privacy-audit requires file output; stdout carries the JSON report");
+    throw std::runtime_error(
+        "--privacy-audit requires file output; stdout carries the JSON report");
   if (input != "-" && output != "-" && std::filesystem::exists(output) &&
       std::filesystem::equivalent(input, output))
     throw std::runtime_error("Input and output must be different files");
@@ -600,14 +605,14 @@ void process_file(const std::string &input, const std::string &output, const Con
               << ",\"full_frame_censor_frames\":" << full
               << ",\"regional_censor_frames\":" << regional
               << ",\"debug_overlay_enabled\":" << (c.debug ? "true" : "false")
-              << ",\"audio_policy\":\"" << c.audio << '"'
-              << ",\"metadata_policy\":\"" << c.metadata << '"'
-              << ",\"output_audio_streams\":" << writer.audio_streams()
+              << ",\"audio_policy\":\"" << c.audio << '"' << ",\"metadata_policy\":\"" << c.metadata
+              << '"' << ",\"output_audio_streams\":" << writer.audio_streams()
               << ",\"disclaimer\":\"Counts describe pipeline decisions, not verified anonymity. "
                  "Faces can be missed; copied audio is not anonymized.\"}\n"
               << std::flush;
     if (!std::cout)
-      throw std::runtime_error("Video export completed, but the privacy audit could not be written");
+      throw std::runtime_error(
+          "Video export completed, but the privacy audit could not be written");
   }
   if (!c.quiet) {
     double seconds =

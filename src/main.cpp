@@ -1,23 +1,24 @@
 #include "blurcam/media.hpp"
 #include <CLI/CLI.hpp>
 #include <charconv>
-#include <string_view>
 #include <iostream>
 #include <opencv2/dnn.hpp>
+#include <string_view>
 extern "C" {
 #include <libavutil/log.h>
 }
 namespace bc = blurcam;
 static void signal_handler(int) { bc::interrupted = 1; }
 static bc::RedactionRegion parse_redaction(std::string_view text) {
-  constexpr const char *error = "--redact-region expects X,Y,WIDTH,HEIGHT: nonnegative coordinates and positive sizes";
+  constexpr const char *error =
+      "--redact-region expects X,Y,WIDTH,HEIGHT: nonnegative coordinates and positive sizes";
   bc::RedactionRegion region{};
   int *parts[] = {&region.x, &region.y, &region.width, &region.height};
   for (int i = 0; i < 4; i++) {
     const auto comma = text.find(',');
     const auto piece = text.substr(0, comma);
-    if (piece.empty() || (comma == text.npos) != (i == 3) ||
-        piece.front() < '0' || piece.front() > '9')
+    if (piece.empty() || (comma == text.npos) != (i == 3) || piece.front() < '0' ||
+        piece.front() > '9')
       throw std::runtime_error(error);
     auto [end, status] = std::from_chars(piece.data(), piece.data() + piece.size(), *parts[i]);
     if (status != std::errc{} || end != piece.data() + piece.size() || (i >= 2 && *parts[i] == 0))
@@ -109,14 +110,17 @@ int main(int argc, char **argv) {
     file->add_option("--codec", c.codec,
                      "auto|h264|h265|vp9|av1|ffv1|h264_nvenc|hevc_nvenc|av1_nvenc");
     file->add_option("--audio", c.audio, "copy compatible audio tracks or drop all audio");
-    file->add_option("--metadata", c.metadata, "copy or drop source container and copied audio-stream tags");
+    file->add_option("--metadata", c.metadata,
+                     "copy or drop source container and copied audio-stream tags");
     file->add_flag("--overwrite", c.overwrite, "Atomically replace an existing output");
     file->add_option_function<std::string>(
-        "--redact-region", [&](const std::string &region) {
-          if (c.redaction_regions.size() >= 32)
-            throw std::runtime_error("--redact-region accepts at most 32 rectangles");
-          c.redaction_regions.push_back(parse_redaction(region));
-        }, "Black out X,Y,WIDTH,HEIGHT in every frame; repeat for up to 32 pixel rectangles")
+            "--redact-region",
+            [&](const std::string &region) {
+              if (c.redaction_regions.size() >= 32)
+                throw std::runtime_error("--redact-region accepts at most 32 rectangles");
+              c.redaction_regions.push_back(parse_redaction(region));
+            },
+            "Black out X,Y,WIDTH,HEIGHT in every frame; repeat for up to 32 pixel rectangles")
         ->trigger_on_parse();
     bool privacy_audit = false;
     file->add_flag("--privacy-audit", privacy_audit,

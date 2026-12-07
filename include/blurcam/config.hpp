@@ -13,7 +13,8 @@ struct Config {
   std::array<std::string, 9> filter_slots{"blur", "pixelate", "glitch", "censor", "vhs"};
   std::string preset, mask = "box", blur_type = "gaussian", faces = "all",
                       failsafe_mode = "full-frame";
-  std::string acceleration = "auto", codec = "auto", audio = "copy", metadata = "copy", model, image;
+  std::string acceleration = "auto", codec = "auto", audio = "copy", metadata = "copy", model,
+              image;
   double confidence = .75, padding = .3, smoothing = .45;
   int detection_interval = 5, detector_size = 640, max_faces = 32, blur_radius = 45,
       pixel_size = 20, seed = 0, threads = 2;
