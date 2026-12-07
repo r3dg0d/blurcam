@@ -24,6 +24,7 @@ public:
   int video_index() const;
   AVRational fps() const;
   AVRational timebase() const;
+  AVRational sample_aspect_ratio() const;
   cv::Size size() const;
 };
 class Writer {
@@ -37,8 +38,10 @@ public:
   void audio(const AVPacket *);
   void finish();
   const std::string &codec() const;
+  size_t audio_streams() const;
 };
-void process_file(const std::string &, const std::string &, const Config &);
+void process_file(const std::string &, const std::string &, const Config &, bool privacy_audit,
+                  std::unique_ptr<Detector> detector = {});
 void live(const std::string &device, const std::string &output, const std::string &test_input,
           const Config &, bool preview);
 void devices(bool modes);

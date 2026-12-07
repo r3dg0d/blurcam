@@ -7,6 +7,7 @@ import QtQuick.Dialogs
 import QtQuick.Layouts
 import Quickshell
 import Quickshell.Io
+import "inir/BlurCamPlan.js" as BlurCamPlan
 
 ShellRoot {
     id: shell
@@ -84,15 +85,45 @@ ShellRoot {
         slotSettings.assignments = updated.join(",")
     }
 
-    function run() {
-        const settings = [
+    function protectionArgs() {
+        return [
             "--effect", effect.currentValue, "--faces", "all", "--debug=false",
             "--privacy-failsafe=" + (failsafe.checked ? "true" : "false"),
             "--failsafe-mode", protection.currentValue
         ]
+    }
+
+    function filePlan() {
+        if (regionPlan.error)
+            return { args: [], error: regionPlan.error }
+        if (!source.text.startsWith("/") || !destination.text.startsWith("/")
+            || source.text === destination.text || !/\.(mp4|mkv|webm)$/i.test(destination.text)) {
+            return { args: [], error: "Choose different absolute input and output video paths." }
+        }
+        return {
+            args: ["file", "--overwrite=" + (overwrite.checked ? "true" : "false"),
+                   "--output=" + destination.text, "--audio", retainAudio.checked ? "copy" : "drop",
+                   "--metadata", retainTags.checked ? "copy" : "drop",
+                   ...protectionArgs(), ...regionPlan.args, "--", source.text],
+            error: ""
+        }
+    }
+
+    readonly property var regionPlan: BlurCamPlan.parseRegions(regions.text)
+    readonly property var exportPlan: filePlan()
+
+    function showFilePlan() {
+        if (busy || modes.currentIndex !== 2 || exportPlan.error)
+            return
+        commandPreview.text = JSON.stringify([executable].concat(exportPlan.args), null, 2)
+        planDialog.open()
+    }
+
+    function run() {
+        const settings = protectionArgs()
         if (modes.currentIndex === 2) {
-            start("File export", ["file", "--overwrite=" + (overwrite.checked ? "true" : "false"),
-                                  "--output=" + destination.text, ...settings, "--", source.text])
+            if (!exportPlan.error)
+                start("File export", exportPlan.args)
             return
         }
         const slotArgs = slots.flatMap((name, index) =>
@@ -178,6 +209,37 @@ ShellRoot {
             defaultSuffix: "mp4"
             nameFilters: ["Video files (*.mp4 *.mkv *.webm)"]
             onAccepted: destination.text = shell.localPath(selectedFile)
+        }
+
+        Dialog {
+            id: planDialog
+            title: "Offline export command"
+            standardButtons: Dialog.Close
+            modal: true
+            anchors.centerIn: parent
+            width: Math.min(window.width - 64, 620)
+            height: Math.min(window.height - 64, 530)
+
+            contentItem: ColumnLayout {
+                Label {
+                    Layout.fillWidth: true
+                    wrapMode: Text.WordWrap
+                    text: "Arguments are shown as a JSON array, not shell text. This preview does not open or inspect the input or output."
+                }
+                ScrollView {
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    TextArea {
+                        id: commandPreview
+                        readOnly: true
+                        selectByMouse: true
+                        wrapMode: TextEdit.WrapAnywhere
+                        font.family: "monospace"
+                        Accessible.name: "Offline export argument list"
+                    }
+                }
+            }
+            onClosed: commandPreview.text = ""
         }
 
         ColumnLayout {
@@ -303,13 +365,42 @@ ShellRoot {
                 }
             }
 
-            Label { text: "Filter slots"; font.bold: true }
+            Label { text: "Offline privacy options"; font.bold: true; visible: form.fileMode }
+
+            RowLayout {
+                Layout.fillWidth: true
+                visible: form.fileMode
+                enabled: !shell.busy
+                CheckBox { id: retainAudio; text: "Keep original audio" }
+                CheckBox { id: retainTags; text: "Keep source tags" }
+            }
+
+            TextField {
+                id: regions
+                Layout.fillWidth: true
+                visible: form.fileMode
+                enabled: !shell.busy
+                placeholderText: "X,Y,WIDTH,HEIGHT; X,Y,WIDTH,HEIGHT"
+                Accessible.name: "Fixed black rectangles, separated by semicolons"
+            }
+
+            Label {
+                Layout.fillWidth: true
+                visible: form.fileMode
+                wrapMode: Text.WordWrap
+                color: shell.regionPlan.error ? "#ffba80" : "#a4b2c7"
+                text: shell.regionPlan.error || "Optional fixed black rectangles, in decoded pixels from the upper left. "
+                    + "They do not follow movement. Frame bounds are checked during export."
+            }
+
+            Label { text: "Filter slots"; font.bold: true; visible: !form.fileMode }
 
             GridLayout {
                 Layout.fillWidth: true
                 columns: 3
                 columnSpacing: 12
                 rowSpacing: 6
+                visible: !form.fileMode
                 enabled: !shell.busy
 
                 Repeater {
@@ -341,7 +432,7 @@ ShellRoot {
 
                         Shortcut {
                             sequence: String(slotRow.index + 1)
-                            enabled: !shell.busy && slotRow.available && !camera.activeFocus
+                            enabled: !form.fileMode && !shell.busy && slotRow.available && !camera.activeFocus
                                 && !loopback.activeFocus && !source.activeFocus && !destination.activeFocus
                             onActivated: shell.selectedFilter = slotRow.assigned
                         }
@@ -353,9 +444,21 @@ ShellRoot {
                 Layout.fillWidth: true
                 wrapMode: Text.WordWrap
                 color: "#a4b2c7"
-                text: form.fileMode ? "Exports MP4, MKV or WebM. Compatible audio tracks are copied."
+                text: form.fileMode ? (retainAudio.checked
+                    ? "Compatible audio is copied unchanged and is not anonymized."
+                    : "Original audio is dropped.") + (retainTags.checked
+                    ? " Source tags are kept where supported." : " Source tags are omitted.")
                     : form.virtualMode ? "Publish filtered video to an existing v4l2loopback device."
                     : "Opens a separate preview window. Press 1–9 there to switch filters."
+            }
+
+            Label {
+                Layout.fillWidth: true
+                wrapMode: Text.WordWrap
+                color: failsafe.checked ? "#a4b2c7" : "#ffba80"
+                text: failsafe.checked
+                    ? "Review output before sharing. The fail-safe cannot protect faces the detector misses."
+                    : "Privacy fail-safe is off. Output can show unfiltered faces when tracking fails."
             }
 
             RowLayout {
@@ -372,11 +475,16 @@ ShellRoot {
                     onClicked: shell.stop()
                 }
                 Button {
+                    text: "Preview command"
+                    visible: form.fileMode
+                    enabled: !shell.busy && !shell.exportPlan.error
+                    onClicked: shell.showFilePlan()
+                }
+                Button {
                     text: form.fileMode ? "Export video" : form.virtualMode ? "Start virtual camera" : "Open preview"
                     highlighted: true
                     enabled: !shell.busy && (form.fileMode
-                        ? source.text.startsWith("/") && destination.text.startsWith("/")
-                            && /\.(mp4|mkv|webm)$/i.test(destination.text) && source.text !== destination.text
+                        ? !shell.exportPlan.error
                         : camera.text.trim() !== "" && (!form.virtualMode
                             || /^\/dev\/video[0-9]+$/.test(loopback.text) && camera.text !== loopback.text))
                     onClicked: shell.run()

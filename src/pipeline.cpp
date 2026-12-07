@@ -36,15 +36,17 @@ Metrics Pipeline::process(cv::Mat &frame) {
   for (const auto &face : tracker_.tracks())
     previous_region |= face.cover.empty() ? face.box : face.cover;
   auto start = Clock::now();
+  bool hard_fault = false;
   try {
     tracker_.predict(frame);
   } catch (const cv::Exception &) {
     tracker_.reset();
+    hard_fault = true;
     m.reason = "tracker failure";
   }
   m.tracker_ms = ms(start);
   bool unsafe = tracker_.lost() || tracker_.tracks().empty();
-  if (frame_ % config_.detection_interval == 0 || unsafe || changed) {
+  if (frame_ % config_.detection_interval == 0 || unsafe || changed || full_frame_recovery_) {
     m.detected = true;
     start = Clock::now();
     try {
@@ -54,10 +56,13 @@ Metrics Pipeline::process(cv::Mat &frame) {
         faces.resize(config_.max_faces);
       tracker_.refresh(faces, frame);
       unsafe = overflow || faces.empty() || tracker_.lost();
-      if (overflow)
+      if (overflow) {
+        hard_fault = true;
         m.reason = "face limit exceeded";
+      }
     } catch (const std::exception &e) {
       unsafe = true;
+      hard_fault = true;
       m.reason = "detector failure";
       if (config_.verbose)
         std::cerr << "blurcam: " << e.what() << '\n';
@@ -71,26 +76,14 @@ Metrics Pipeline::process(cv::Mat &frame) {
     current_region |= f.cover.empty() ? f.box : f.cover;
     selected.push_back(f);
   }
-  if (unsafe)
-    recovery_ = 0;
-  else if (m.detected)
-    recovery_++;
-  if (config_.privacy_failsafe && recovery_ < 2)
-    unsafe = true;
-  if (unsafe)
-    known_region_ |= previous_region | current_region;
-  else
-    known_region_ = current_region;
-  m.unsafe = unsafe;
   m.faces = int(selected.size());
-  if (unsafe && m.reason.empty())
-    m.reason = "tracking uncertain / awaiting confirmation";
   std::vector<cv::Rect> regions;
+  const bool explicit_target = config_.faces != "all" && config_.faces != "largest";
   if (config_.faces == "largest" && !selected.empty()) {
     auto f = *std::max_element(selected.begin(), selected.end(),
                                [](auto &a, auto &b) { return a.box.area() < b.box.area(); });
     selected = {f};
-  } else if (config_.faces != "all" && config_.faces != "largest") {
+  } else if (explicit_target) {
     int id = std::stoi(config_.faces);
     std::erase_if(selected, [&](auto &f) { return f.id != id; });
   }
@@ -99,14 +92,45 @@ Metrics Pipeline::process(cv::Mat &frame) {
     if (!r.empty())
       regions.push_back(r);
   }
+  // Detections of other faces cannot confirm coverage for a requested ID.
+  // Without a usable target region we do not know where it might be.
+  const bool target_missing = config_.privacy_failsafe && explicit_target && regions.empty();
+  if (target_missing) {
+    unsafe = true;
+    if (m.reason.empty())
+      m.reason = "selected face has no usable coverage";
+  }
+  // A failed detector or tracker does not establish where unknown faces
+  // might be. A stale region is not sufficient until two clean detections.
+  if (config_.privacy_failsafe && hard_fault) {
+    full_frame_recovery_ = true;
+    unsafe = true;
+  }
+  if (unsafe)
+    recovery_ = 0;
+  else if (m.detected && recovery_ < 2)
+    recovery_++;
+  if (recovery_ >= 2)
+    full_frame_recovery_ = false;
+  if (config_.privacy_failsafe && recovery_ < 2)
+    unsafe = true;
+  if (unsafe)
+    known_region_ |= previous_region | current_region;
+  else
+    known_region_ = current_region;
+  m.unsafe = unsafe;
+  if (unsafe && m.reason.empty())
+    m.reason = "tracking uncertain / awaiting confirmation";
   start = Clock::now();
   if (config_.privacy_failsafe && unsafe) {
     // The safety layer uses opaque censoring, independent of decorative effect and mask settings.
     auto safety = padded_rect(known_region_, frame.size(), config_.padding);
-    if (config_.failsafe_mode == "full-frame" || safety.empty() ||
-        m.reason == "face limit exceeded")
+    m.safety_coverage = SafetyCoverage::Region;
+    if (target_missing || full_frame_recovery_ || config_.failsafe_mode == "full-frame" ||
+        safety.empty()) {
+      m.safety_coverage = SafetyCoverage::FullFrame;
       frame.setTo(cv::Scalar::all(0));
-    else if (config_.failsafe_mode == "upper-body") {
+    } else if (config_.failsafe_mode == "upper-body") {
       const int upper_height = std::max(1, frame.rows * 3 / 4);
       frame.rowRange(0, upper_height).setTo(cv::Scalar::all(0));
       if (safety.br().y > upper_height)
@@ -124,7 +148,8 @@ Metrics Pipeline::process(cv::Mat &frame) {
               << (unsafe && config_.privacy_failsafe ? "; fail-safe active" : "") << '\n';
     last_unsafe_ = unsafe;
   }
-  if (config_.debug) {
+  // A full-frame censor must not expose stale face positions or tracking IDs.
+  if (config_.debug && m.safety_coverage != SafetyCoverage::FullFrame) {
     for (auto &f : selected) {
       auto r = padded_rect(f.box, frame.size(), 0);
       cv::rectangle(frame, r, {0, 255, 255}, 2);

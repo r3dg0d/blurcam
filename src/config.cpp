@@ -83,6 +83,8 @@ void load_config(Config &c, const std::filesystem::path &path, const std::string
   get("camera", "height", c.height);
   get("camera", "fps", c.fps);
   get("output", "codec", c.codec);
+  get("output", "audio", c.audio);
+  get("output", "metadata", c.metadata);
   get("compute", "backend", c.acceleration);
   get("compute", "threads", c.threads);
 }
@@ -97,6 +99,8 @@ void apply_preset(Config &c, const std::string &name) {
     c.effects = {"censor"};
     c.padding = .5;
     c.privacy_failsafe = true;
+    c.audio = "drop";
+    c.metadata = "drop";
   } else if (name == "cyberpunk" || name == "glitch" || name == "medium") {
     c.effects = {"glitch"};
     c.pixel_size = 18;
@@ -146,6 +150,8 @@ void validate(const Config &c) {
   const std::set<std::string> codecs{"auto",       "h264",       "h265",      "vp9", "av1",
                                      "h264_nvenc", "hevc_nvenc", "av1_nvenc", "ffv1"};
   fail(codecs.contains(c.codec), "unsupported codec");
+  fail(c.audio == "copy" || c.audio == "drop", "audio must be copy or drop");
+  fail(c.metadata == "copy" || c.metadata == "drop", "metadata must be copy or drop");
   const auto &catalog = effect_catalog();
   auto known_effect = [&](const std::string &name) {
     return std::any_of(catalog.begin(), catalog.end(),
@@ -185,7 +191,7 @@ void save_config(const Config &c, const std::filesystem::path &p) {
                                          {"failsafe_mode", c.failsafe_mode}}},
                 {"camera", toml::table{{"width", c.width}, {"height", c.height}, {"fps", c.fps}}},
                 {"compute", toml::table{{"backend", c.acceleration}, {"threads", c.threads}}},
-                {"output", toml::table{{"codec", c.codec}}}};
+                {"output", toml::table{{"codec", c.codec}, {"audio", c.audio}, {"metadata", c.metadata}}}};
   // Exclusive creation closes the check/open race, including symlinks.
   const auto text = [&] {
     std::ostringstream s;

@@ -180,6 +180,37 @@ int main() {
     const cv::Rect lower_background(145, 100, 15, 28);
     expect(equal(f(lower_background), original(lower_background)),
            "Upper-body fail-safe preserves lower background outside known coverage");
+    // A different reliable face must not reopen the output when the
+    // operator is explicitly waiting for a tracked ID that's no longer visible.
+    Config targeted = c;
+    targeted.effects = {"censor"};
+    targeted.faces = "0";
+    fake = std::make_unique<Fake>();
+    detector = fake.get();
+    detector->results = {first};
+    Pipeline target_pipeline(targeted, std::move(fake));
+    for (int i = 0; i < 2; i++) {
+      f = original.clone();
+      target_pipeline.process(f);
+    }
+    expect(cv::norm(f(cv::Rect(20, 20, 30, 30))) == 0 &&
+               equal(f(cv::Rect(100, 70, 30, 30)), original(cv::Rect(100, 70, 30, 30))),
+           "A confirmed numeric target censors only its selected face");
+    detector->results = {second};
+    for (int i = 0; i < 3; i++) {
+      f = original.clone();
+      const auto metrics = target_pipeline.process(f);
+      expect(metrics.unsafe && cv::norm(f) == 0,
+             "A different tracked ID must not reopen output without the selected face");
+    }
+    targeted.privacy_failsafe = false;
+    fake = std::make_unique<Fake>();
+    fake->results = {second};
+    targeted.faces = "99";
+    Pipeline unprotected_target(targeted, std::move(fake));
+    f = original.clone();
+    unprotected_target.process(f);
+    expect(equal(f, original), "Missing ID without fail-safe preserves explicit subset behavior");
     c.failsafe_mode = "full-frame";
     c.privacy_failsafe = false;
     Tracker tracker(c);
@@ -209,6 +240,7 @@ int main() {
     Config config;
     apply_preset(config, "max-privacy");
     expect(config.privacy_failsafe && config.effects[0] == "censor", "Privacy preset");
+    expect(config.metadata == "drop" && config.audio == "drop", "Privacy preset drops source tags and audio");
     config.confidence = 2;
     bool rejected = false;
     try {

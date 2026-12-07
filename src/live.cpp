@@ -19,6 +19,7 @@ extern "C" {
 #include <linux/videodev2.h>
 #include <optional>
 #include <poll.h>
+#include <stop_token>
 #include <sys/ioctl.h>
 #include <thread>
 #include <unistd.h>
@@ -249,15 +250,20 @@ void live(const std::string &device, const std::string &output, const std::strin
     uint64_t drops = 0, captured = 0;
     std::chrono::steady_clock::time_point captured_at;
   } slot;
-  std::jthread capture([&] {
+  std::jthread capture([&](std::stop_token stop) {
     try {
       VideoFrame frame;
       auto next = std::chrono::steady_clock::now();
-      while (!interrupted && reader.next(frame)) {
+      std::mutex pacing_mutex;
+      std::condition_variable_any pacing;
+      while (!stop.stop_requested() && !interrupted && reader.next(frame)) {
         if (!test_input.empty()) {
+          std::unique_lock lock(pacing_mutex);
+          pacing.wait_until(lock, stop, next, [] { return false; });
           next += std::chrono::microseconds(int64_t(1000000. / av_q2d(reader.fps())));
-          std::this_thread::sleep_until(next);
         }
+        if (stop.stop_requested() || interrupted)
+          break;
         std::lock_guard lock(slot.mutex);
         if (slot.latest)
           slot.drops++;
@@ -382,6 +388,8 @@ void live(const std::string &device, const std::string &output, const std::strin
         break;
     }
   } catch (...) {
+    interrupted = 1;
+    capture.request_stop();
     last.setTo(cv::Scalar::all(0));
     try {
       if (sink)
@@ -392,11 +400,12 @@ void live(const std::string &device, const std::string &output, const std::strin
     }
     throw;
   }
+  interrupted = 1;
+  capture.request_stop();
   // Replace the last virtual frame with black when the producer stops.
   last.setTo(cv::Scalar::all(0));
   if (sink)
     sink->send(last);
-  interrupted = 1;
   capture.join();
   if (!c.quiet)
     std::cerr << "Live: " << count << " frames; captured=" << slot.captured

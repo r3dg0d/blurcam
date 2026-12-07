@@ -61,10 +61,12 @@ public:
   void render(cv::Mat &, const std::vector<cv::Rect> &, uint64_t);
   void change(const Config &);
 };
+enum class SafetyCoverage { None, Region, FullFrame };
 struct Metrics {
   double detector_ms = 0, tracker_ms = 0, effects_ms = 0, total_ms = 0;
   int faces = 0;
   bool unsafe = true, detected = false;
+  SafetyCoverage safety_coverage = SafetyCoverage::None;
   std::string reason;
 };
 class Pipeline {
@@ -75,7 +77,7 @@ class Pipeline {
   uint64_t frame_ = 0;
   cv::Size size_;
   cv::Rect2f known_region_;
-  bool last_unsafe_ = false;
+  bool last_unsafe_ = false, full_frame_recovery_ = false;
   int recovery_ = 0;
 
 public:

@@ -24,6 +24,13 @@ static cv::Mat tracking_gray(const cv::Mat &frame) {
   return gray;
 }
 void Tracker::predict(const cv::Mat &frame) {
+  if (tracks_.empty()) {
+    // A previous grayscale frame cannot predict anything without tracks.
+    // A successful refresh seeds it from the current frame on acquisition.
+    previous_.release();
+    lost_ = false;
+    return;
+  }
   auto gray = tracking_gray(frame);
   const float sx = float(frame.cols) / gray.cols, sy = float(frame.rows) / gray.rows;
   lost_ = false;
@@ -34,10 +41,8 @@ void Tracker::predict(const cv::Mat &frame) {
     return;
   }
   std::vector<cv::Mat> previous_pyramid, current_pyramid;
-  if (!tracks_.empty()) {
-    cv::buildOpticalFlowPyramid(previous_, previous_pyramid, {21, 21}, 3);
-    cv::buildOpticalFlowPyramid(gray, current_pyramid, {21, 21}, 3);
-  }
+  cv::buildOpticalFlowPyramid(previous_, previous_pyramid, {21, 21}, 3);
+  cv::buildOpticalFlowPyramid(gray, current_pyramid, {21, 21}, 3);
   for (auto &f : tracks_) {
     std::vector<cv::Point2f> pts;
     auto r = padded_rect({f.box.x / sx, f.box.y / sy, f.box.width / sx, f.box.height / sy},
@@ -154,6 +159,9 @@ void Tracker::refresh(const std::vector<Face> &detections, const cv::Mat &frame)
         std::remove_if(tracks_.begin(), tracks_.end(), [](const Face &f) { return !f.reliable; }),
         tracks_.end());
   }
-  previous_ = tracking_gray(frame);
+  if (tracks_.empty())
+    previous_.release();
+  else
+    previous_ = tracking_gray(frame);
 }
 } // namespace blurcam
