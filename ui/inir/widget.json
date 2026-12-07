@@ -1,0 +1,13 @@
+{
+  "name": "BlurCam",
+  "description": "Preview a local fixed-mask export command without opening media.",
+  "version": "1.0.0",
+  "icon": "privacy_tip",
+  "category": "tools",
+  "main": "BlurCamWidget.qml",
+  "service": "BlurCamService.qml",
+  "iris": { "main": "BlurCamCard.qml", "slots": ["island.desktop"] },
+  "ii": { "main": "BlurCamCard.qml", "slots": ["sidebar.left", "sidebar.right"] },
+  "waffle": { "main": "BlurCamCard.qml" },
+  "defaultSize": { "width": 270, "height": 56 }
+}

@@ -1,0 +1,4 @@
+singleton BlurCamPreviewState 1.0 BlurCamPreviewState.qml
+BlurCamCard 1.0 BlurCamCard.qml
+BlurCamPreview 1.0 BlurCamPreview.qml
+BlurCamService 1.0 BlurCamService.qml

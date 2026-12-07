@@ -1,12 +1,33 @@
 #include "blurcam/media.hpp"
 #include <CLI/CLI.hpp>
+#include <charconv>
 #include <iostream>
 #include <opencv2/dnn.hpp>
+#include <string_view>
 extern "C" {
 #include <libavutil/log.h>
 }
 namespace bc = blurcam;
 static void signal_handler(int) { bc::interrupted = 1; }
+static bc::RedactionRegion parse_redaction(std::string_view text) {
+  constexpr const char *error =
+      "--redact-region expects X,Y,WIDTH,HEIGHT: nonnegative coordinates and positive sizes";
+  bc::RedactionRegion region{};
+  int *parts[] = {&region.x, &region.y, &region.width, &region.height};
+  for (int i = 0; i < 4; i++) {
+    const auto comma = text.find(',');
+    const auto piece = text.substr(0, comma);
+    if (piece.empty() || (comma == text.npos) != (i == 3) || piece.front() < '0' ||
+        piece.front() > '9')
+      throw std::runtime_error(error);
+    auto [end, status] = std::from_chars(piece.data(), piece.data() + piece.size(), *parts[i]);
+    if (status != std::errc{} || end != piece.data() + piece.size() || (i >= 2 && *parts[i] == 0))
+      throw std::runtime_error(error);
+    if (i != 3)
+      text.remove_prefix(comma + 1);
+  }
+  return region;
+}
 int main(int argc, char **argv) {
   try {
     bc::Config c;
@@ -80,7 +101,7 @@ int main(int argc, char **argv) {
     app.add_option("--image", c.image, "RGBA overlay image");
     app.add_option("--threads", c.threads, "OpenCV/codec worker count (1..64)");
     auto *file = app.add_subcommand(
-        "file", "Process file/stdin; preserve timestamps and copy all compatible audio streams");
+        "file", "Process file/stdin; preserve timestamps and optionally copy compatible audio");
     file->fallthrough();
     std::string input, output, positional;
     file->add_option("input", input, "Input video or - for stdin")->required();
@@ -88,7 +109,22 @@ int main(int argc, char **argv) {
     file->add_option("-o,--output", output, "Output destination");
     file->add_option("--codec", c.codec,
                      "auto|h264|h265|vp9|av1|ffv1|h264_nvenc|hevc_nvenc|av1_nvenc");
+    file->add_option("--audio", c.audio, "copy compatible audio tracks or drop all audio");
+    file->add_option("--metadata", c.metadata,
+                     "copy or drop source container and copied audio-stream tags");
     file->add_flag("--overwrite", c.overwrite, "Atomically replace an existing output");
+    file->add_option_function<std::string>(
+            "--redact-region",
+            [&](const std::string &region) {
+              if (c.redaction_regions.size() >= 32)
+                throw std::runtime_error("--redact-region accepts at most 32 rectangles");
+              c.redaction_regions.push_back(parse_redaction(region));
+            },
+            "Black out X,Y,WIDTH,HEIGHT in every frame; repeat for up to 32 pixel rectangles")
+        ->trigger_on_parse();
+    bool privacy_audit = false;
+    file->add_flag("--privacy-audit", privacy_audit,
+                   "Print aggregate privacy decisions as JSON after a successful file export");
     std::string camera = "/dev/video0", virtual_output = "/dev/video10", test_input, live_output;
     int limit = 0;
     bool no_preview = false;
@@ -182,7 +218,7 @@ int main(int argc, char **argv) {
         throw std::runtime_error("Choose positional output or --output, not both");
       if (output.empty())
         throw std::runtime_error("file requires an output path or -o");
-      bc::process_file(input, output, c);
+      bc::process_file(input, output, c, privacy_audit);
     } else if (*preview || *webcam || *virtualcam) {
       c.frames = limit;
       bc::live(camera, *virtualcam ? virtual_output : live_output, test_input, c,
@@ -215,7 +251,7 @@ int main(int argc, char **argv) {
       const std::string words =
           "file webcam virtualcam preview devices effects benchmark info models completions --help "
           "--effect --preset --backend --privacy-failsafe --padding --confidence --device --output "
-          "--model --debug --verbose";
+          "--model --debug --verbose --privacy-audit --audio --metadata --redact-region";
       if (shell == "bash")
         std::cout << "_blurcam() { COMPREPLY=( $(compgen -W '" << words
                   << "' -- \"${COMP_WORDS[COMP_CWORD]}\") ); }; complete -F _blurcam blurcam\n";

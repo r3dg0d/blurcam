@@ -1,4 +1,6 @@
 #include "blurcam/media.hpp"
+#include "fixed_redaction.hpp"
+#include "orientation.hpp"
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavdevice/avdevice.h>
@@ -12,9 +14,16 @@ extern "C" {
 #include <fcntl.h>
 #include <iostream>
 #include <map>
+#include <mutex>
+#include <sys/stat.h>
 #include <unistd.h>
+#include <unordered_set>
 namespace blurcam {
 volatile sig_atomic_t interrupted = 0;
+static void check_export_cancelled() {
+  if (interrupted)
+    throw std::runtime_error("Interrupted; export cancelled");
+}
 static std::string error(int n) {
   char s[AV_ERROR_MAX_STRING_SIZE];
   av_strerror(n, s, sizeof(s));
@@ -24,21 +33,48 @@ static void check(int n, const char *action) {
   if (n < 0)
     throw std::runtime_error(std::string(action) + ": " + error(n));
 }
+namespace {
+// Some decoders (notably FFV1 CRC failures) conceal damage and emit a frame
+// without any public error flag. Observe error-level messages only for codec
+// contexts belonging to BlurCam readers, including their FFmpeg worker copies.
+std::mutex decoder_log_mutex;
+std::unordered_set<std::atomic_bool *> decoder_error_flags;
+std::once_flag decoder_log_setup;
+
+void watch_decoder_logs(void *object, int level, const char *message, va_list args) {
+  if (object && level <= AV_LOG_ERROR &&
+      *static_cast<const AVClass **>(object) == avcodec_get_class()) {
+    auto *flag = static_cast<std::atomic_bool *>(static_cast<AVCodecContext *>(object)->opaque);
+    std::lock_guard lock(decoder_log_mutex);
+    if (decoder_error_flags.contains(flag))
+      flag->store(true);
+  }
+  av_log_default_callback(object, level, message, args);
+}
+} // namespace
+
 struct Reader::Impl {
   AVFormatContext *input = nullptr;
   AVCodecContext *decoder = nullptr;
   AVFrame *frame = av_frame_alloc();
   AVPacket *packet = av_packet_alloc();
   SwsContext *sws = nullptr;
+  Turn turn = Turn::None;
+  cv::Mat coded_image;
   int video = -1;
   bool draining = false;
   int64_t fallback = 0;
   std::atomic<int64_t> deadline{0};
+  std::atomic_bool decoder_error{false};
   ~Impl() {
     sws_freeContext(sws);
     av_frame_free(&frame);
     av_packet_free(&packet);
     avcodec_free_context(&decoder);
+    {
+      std::lock_guard lock(decoder_log_mutex);
+      decoder_error_flags.erase(&decoder_error);
+    }
     avformat_close_input(&input);
   }
   static int interrupt(void *opaque) {
@@ -63,19 +99,34 @@ Reader::Reader(const std::string &path, const Config &c, bool camera)
     throw std::bad_alloc();
   s.input->interrupt_callback = {Impl::interrupt, &s};
   AVDictionary *options = nullptr;
-  av_dict_set(&options, "protocol_whitelist", "file,pipe", 0);
+  auto set_input_option = [&](const char *key, const char *value) {
+    const int result = av_dict_set(&options, key, value, 0);
+    if (result < 0) {
+      av_dict_free(&options);
+      check(result, "Set input option");
+    }
+  };
+  set_input_option("protocol_whitelist", "file,pipe");
   const AVInputFormat *format = nullptr;
   if (camera) {
     avdevice_register_all();
     format = av_find_input_format("v4l2");
     std::string resolution = std::to_string(c.width) + "x" + std::to_string(c.height);
-    av_dict_set(&options, "video_size", resolution.c_str(), 0);
-    av_dict_set(&options, "framerate", std::to_string(c.fps).c_str(), 0);
+    set_input_option("video_size", resolution.c_str());
+    set_input_option("framerate", std::to_string(c.fps).c_str());
     s.timeout();
+  } else {
+    // File mode and paced replay are single-container inputs, not playlists.
+    // A protocol allowlist alone still permits an HLS manifest to read
+    // additional local files, whose audio could otherwise be copied out.
+    set_input_option("format_whitelist", "mov,matroska,webm");
+    set_input_option("enable_drefs", "0");
+    set_input_option("use_absolute_path", "0");
   }
   int r = avformat_open_input(&s.input, path == "-" ? "pipe:0" : path.c_str(), format, &options);
   av_dict_free(&options);
-  check(r, "Open input (check path/device permission)");
+  check(r, camera ? "Open camera (check device permission)"
+                  : "Open standalone MP4-family, MKV or WebM input");
   check(avformat_find_stream_info(s.input, nullptr), "Read stream metadata");
   s.video = av_find_best_stream(s.input, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
   check(s.video, "Find video stream");
@@ -83,20 +134,18 @@ Reader::Reader(const std::string &path, const Config &c, bool camera)
   if (params->width <= 0 || params->height <= 0 ||
       int64_t(params->width) * params->height > 7680LL * 4320)
     throw std::runtime_error("Input resolution exceeds 7680x4320 pixel budget");
-  // Preserve only inputs whose orientation is explicit in the pixels.
   if (av_dict_get(s.input->streams[s.video]->metadata, "rotate", nullptr, 0))
     throw std::runtime_error(
         "Rotation metadata not supported; normalize orientation with FFmpeg first");
 #if LIBAVCODEC_VERSION_MAJOR >= 61
   for (int i = 0; i < params->nb_coded_side_data; i++)
-    if (params->coded_side_data[i].type == AV_PKT_DATA_DISPLAYMATRIX)
-      throw std::runtime_error(
-          "Display rotation metadata not supported; normalize with FFmpeg first");
+    if (const auto &data = params->coded_side_data[i]; data.type == AV_PKT_DATA_DISPLAYMATRIX)
+      s.turn = display_turn(data.data, data.size);
 #else
   size_t matrix_size = 0;
-  if (av_stream_get_side_data(s.input->streams[s.video], AV_PKT_DATA_DISPLAYMATRIX, &matrix_size))
-    throw std::runtime_error(
-        "Display rotation metadata not supported; normalize with FFmpeg first");
+  if (auto *matrix = av_stream_get_side_data(s.input->streams[s.video], AV_PKT_DATA_DISPLAYMATRIX,
+                                             &matrix_size))
+    s.turn = display_turn(matrix, matrix_size);
 #endif
   const auto *dec = avcodec_find_decoder(params->codec_id);
   if (!dec)
@@ -107,6 +156,15 @@ Reader::Reader(const std::string &path, const Config &c, bool camera)
   check(avcodec_parameters_to_context(s.decoder, params), "Initialize decoder");
   s.decoder->thread_count = c.threads;
   s.decoder->max_pixels = 7680LL * 4320;
+  // Prefer a stopped stream to a decoder concealing damaged pixels that may
+  // invalidate tracking or look like successfully processed source footage.
+  s.decoder->err_recognition |= AV_EF_CRCCHECK | AV_EF_EXPLODE;
+  std::call_once(decoder_log_setup, [] { av_log_set_callback(watch_decoder_logs); });
+  {
+    std::lock_guard lock(decoder_log_mutex);
+    decoder_error_flags.insert(&s.decoder_error);
+  }
+  s.decoder->opaque = &s.decoder_error;
   check(avcodec_open2(s.decoder, dec, nullptr), "Open decoder");
   s.deadline = 0;
 }
@@ -118,13 +176,28 @@ AVRational Reader::fps() const {
   return r.num && r.den ? r : AVRational{30, 1};
 }
 AVRational Reader::timebase() const { return impl_->input->streams[impl_->video]->time_base; }
-cv::Size Reader::size() const { return {impl_->decoder->width, impl_->decoder->height}; }
+cv::Size Reader::size() const {
+  auto &s = *impl_;
+  return swaps_axes(s.turn) ? cv::Size(s.decoder->height, s.decoder->width)
+                            : cv::Size(s.decoder->width, s.decoder->height);
+}
+AVRational Reader::sample_aspect_ratio() const {
+  auto &s = *impl_;
+  auto ratio = av_guess_sample_aspect_ratio(s.input, s.input->streams[s.video], nullptr);
+  return swaps_axes(s.turn) && ratio.num > 0 && ratio.den > 0 ? av_inv_q(ratio) : ratio;
+}
 bool Reader::next(VideoFrame &out, const std::function<void(const AVPacket *)> &audio) {
   auto &s = *impl_;
   while (!interrupted) {
     int r = avcodec_receive_frame(s.decoder, s.frame);
+    if (s.decoder_error.load())
+      throw std::runtime_error("Decode video: decoder reported an error");
     if (r == 0) {
       auto *f = s.frame;
+      if ((f->flags & AV_FRAME_FLAG_CORRUPT) || f->decode_error_flags)
+        throw std::runtime_error("Decode video: corrupt or concealed frame");
+      if (const auto *matrix = av_frame_get_side_data(f, AV_FRAME_DATA_DISPLAYMATRIX))
+        check_display_turn(s.turn, matrix->data, matrix->size);
       if (f->width <= 0 || f->height <= 0 || int64_t(f->width) * f->height > 7680LL * 4320)
         throw std::runtime_error("Decoded frame exceeds pixel budget");
       s.sws = sws_getCachedContext(s.sws, f->width, f->height, AVPixelFormat(f->format), f->width,
@@ -132,10 +205,12 @@ bool Reader::next(VideoFrame &out, const std::function<void(const AVPacket *)> &
                                    nullptr);
       if (!s.sws)
         throw std::runtime_error("Cannot allocate color conversion");
-      out.image.create(f->height, f->width, CV_8UC3);
-      uint8_t *data[4] = {out.image.data, nullptr, nullptr, nullptr};
-      int stride[4] = {int(out.image.step), 0, 0, 0};
+      auto &coded = s.turn == Turn::None ? out.image : s.coded_image;
+      coded.create(f->height, f->width, CV_8UC3);
+      uint8_t *data[4] = {coded.data, nullptr, nullptr, nullptr};
+      int stride[4] = {int(coded.step), 0, 0, 0};
       check(sws_scale(s.sws, f->data, f->linesize, 0, f->height, data, stride), "Convert frame");
+      rotate_display(coded, out.image, s.turn);
       out.pts = f->best_effort_timestamp == AV_NOPTS_VALUE ? s.fallback : f->best_effort_timestamp;
       out.duration = f->duration > 0 ? f->duration : av_rescale_q(1, av_inv_q(fps()), timebase());
       s.fallback = out.pts + out.duration;
@@ -154,12 +229,20 @@ bool Reader::next(VideoFrame &out, const std::function<void(const AVPacket *)> &
       r = av_read_frame(s.input, s.packet);
       s.deadline = 0;
       if (r == AVERROR_EOF) {
+        if (s.input->pb && s.input->pb->error != AVERROR_EOF)
+          check(s.input->pb->error, "Read input");
         check(avcodec_send_packet(s.decoder, nullptr), "Drain decoder");
         s.draining = true;
         break;
       }
       check(r, "Read input (camera disconnected or stalled)");
       if (s.packet->stream_index == s.video) {
+        if (s.packet->flags & AV_PKT_FLAG_CORRUPT)
+          throw std::runtime_error("Read input: corrupt video packet");
+        size_t matrix_size = 0;
+        const auto *matrix =
+            av_packet_get_side_data(s.packet, AV_PKT_DATA_DISPLAYMATRIX, &matrix_size);
+        check_display_turn(s.turn, matrix, matrix_size);
         check(avcodec_send_packet(s.decoder, s.packet), "Submit compressed frame");
         break;
       }
@@ -180,8 +263,8 @@ struct Writer::Impl {
   std::map<int, int> mapping;
   std::map<int64_t, int64_t> durations;
   std::string name;
-  std::filesystem::path destination, temp;
-  int fd = -1;
+  std::filesystem::path destination, output_parent, temp;
+  int fd = -1, parent_fd = -1;
   bool finished = false, overwrite = false, stdout_output = false;
   int64_t last_pts = AV_NOPTS_VALUE;
   ~Impl() {
@@ -197,10 +280,29 @@ struct Writer::Impl {
       output->pb = nullptr;
       avformat_free_context(output);
     }
+    remove_owned_stage();
     if (fd >= 0)
       close(fd);
-    if (!temp.empty())
-      unlink(temp.c_str());
+    if (parent_fd >= 0)
+      close(parent_fd);
+  }
+  static bool same_inode(const struct stat &a, const struct stat &b) {
+    return a.st_dev == b.st_dev && a.st_ino == b.st_ino;
+  }
+  bool staged_name_is_ours() const {
+    struct stat opened{}, named{};
+    return !temp.empty() && fd >= 0 && parent_fd >= 0 && fstat(fd, &opened) == 0 &&
+           fstatat(parent_fd, temp.c_str(), &named, AT_SYMLINK_NOFOLLOW) == 0 &&
+           S_ISREG(named.st_mode) && same_inode(opened, named);
+  }
+  bool output_directory_unchanged() const {
+    struct stat opened{}, named{};
+    return fstat(parent_fd, &opened) == 0 && stat(output_parent.c_str(), &named) == 0 &&
+           same_inode(opened, named);
+  }
+  void remove_owned_stage() {
+    if (staged_name_is_ours())
+      unlinkat(parent_fd, temp.c_str(), 0);
   }
 #if LIBAVFORMAT_VERSION_MAJOR >= 61
   static int write_packet(void *o, const uint8_t *data, int n){
@@ -285,8 +387,7 @@ Writer::Writer(const std::string &path, Reader &reader, const Config &c)
     s.encoder->pix_fmt = AV_PIX_FMT_YUV444P;
   s.encoder->time_base = reader.timebase();
   s.encoder->framerate = reader.fps();
-  s.encoder->sample_aspect_ratio =
-      reader.format()->streams[reader.video_index()]->codecpar->sample_aspect_ratio;
+  s.encoder->sample_aspect_ratio = reader.sample_aspect_ratio();
   s.encoder->thread_count = c.threads;
   s.encoder->gop_size = 60;
   s.encoder->max_b_frames = 0;
@@ -312,36 +413,48 @@ Writer::Writer(const std::string &path, Reader &reader, const Config &c)
   if (!video)
     throw std::bad_alloc();
   check(avcodec_parameters_from_context(video->codecpar, s.encoder), "Create video stream");
+  video->sample_aspect_ratio = s.encoder->sample_aspect_ratio;
   video->time_base = s.encoder->time_base;
   video->avg_frame_rate = reader.fps();
-  for (unsigned i = 0; i < reader.format()->nb_streams; i++) {
+  for (unsigned i = 0; c.audio == "copy" && i < reader.format()->nb_streams; i++) {
     auto *in = reader.format()->streams[i];
     if (in->codecpar->codec_type != AVMEDIA_TYPE_AUDIO)
       continue;
     if (!avformat_query_codec(s.output->oformat, in->codecpar->codec_id, FF_COMPLIANCE_NORMAL))
-      throw std::runtime_error("Audio codec cannot be copied into selected container. Choose MKV "
-                               "or transcode audio with FFmpeg first");
+      throw std::runtime_error("Audio codec cannot be copied into selected container. Choose MKV, "
+                               "transcode audio first, or request --audio drop");
     auto *audio = avformat_new_stream(s.output, nullptr);
     if (!audio)
       throw std::bad_alloc();
     check(avcodec_parameters_copy(audio->codecpar, in->codecpar), "Copy audio parameters");
     audio->codecpar->codec_tag = 0;
     audio->time_base = in->time_base;
-    av_dict_copy(&audio->metadata, in->metadata, 0);
+    if (c.metadata == "copy")
+      check(av_dict_copy(&audio->metadata, in->metadata, 0), "Copy source audio stream tags");
     s.mapping[int(i)] = audio->index;
   }
-  av_dict_copy(&s.output->metadata, reader.format()->metadata, 0);
+  if (c.metadata == "copy") {
+    check(av_dict_copy(&s.output->metadata, reader.format()->metadata, 0),
+          "Copy source container tags");
+    check(av_dict_set(&s.output->metadata, "rotate", nullptr, 0), "Drop baked orientation tag");
+  }
   if (s.stdout_output) {
     s.fd = dup(STDOUT_FILENO);
   } else {
-    auto parent = s.destination.parent_path();
-    if (parent.empty())
-      parent = ".";
-    std::string pattern = (parent / ".blurcam-XXXXXX").string();
+    s.output_parent = s.destination.parent_path();
+    if (s.output_parent.empty())
+      s.output_parent = ".";
+    s.parent_fd = open(s.output_parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (s.parent_fd < 0)
+      throw std::runtime_error("Cannot open output directory");
+    // mkstemp has no dirfd form. On Linux this path stays pinned to the
+    // opened directory, even when its original pathname is moved.
+    std::string pattern = "/proc/self/fd/" + std::to_string(s.parent_fd) + "/.blurcam-XXXXXX";
     std::vector<char> p(pattern.begin(), pattern.end());
     p.push_back(0);
-    s.fd = mkstemp(p.data());
-    s.temp = p.data();
+    s.fd = mkostemp(p.data(), O_CLOEXEC);
+    if (s.fd >= 0)
+      s.temp = std::filesystem::path(p.data()).filename();
   }
   if (s.fd < 0)
     throw std::runtime_error("Cannot create output: " + std::string(std::strerror(errno)));
@@ -360,6 +473,7 @@ Writer::Writer(const std::string &path, Reader &reader, const Config &c)
   s.frame->format = s.encoder->pix_fmt;
   s.frame->width = size.width;
   s.frame->height = size.height;
+  s.frame->sample_aspect_ratio = video->sample_aspect_ratio;
   check(av_frame_get_buffer(s.frame, 32), "Allocate encoder frame");
   s.sws = sws_getContext(size.width, size.height, AV_PIX_FMT_BGR24, size.width, size.height,
                          s.encoder->pix_fmt, SWS_BILINEAR, nullptr, nullptr, nullptr);
@@ -386,11 +500,17 @@ void Writer::video(const VideoFrame &f) {
   check(avcodec_send_frame(s.encoder, s.frame), "Submit encoder frame");
   s.drain();
 }
+size_t Writer::audio_streams() const { return impl_->mapping.size(); }
 void Writer::audio(const AVPacket *packet) {
   auto &s = *impl_;
   auto it = s.mapping.find(packet->stream_index);
   if (it == s.mapping.end())
     return;
+  // The muxer can accept a corrupt packet without preserving the demuxer's
+  // warning flag. Only copy audio when the input has not reported damage.
+  if (packet->flags & AV_PKT_FLAG_CORRUPT)
+    throw std::runtime_error(
+        "Read input: corrupt audio packet; export cancelled (use --audio drop to omit audio)");
   auto *p = av_packet_clone(packet);
   if (!p)
     throw std::bad_alloc();
@@ -405,49 +525,95 @@ void Writer::audio(const AVPacket *packet) {
 }
 void Writer::finish() {
   auto &s = *impl_;
+  check_export_cancelled();
   check(avcodec_send_frame(s.encoder, nullptr), "Flush encoder");
   s.drain();
+  check_export_cancelled();
   check(av_write_trailer(s.output), "Finalize output");
   avio_flush(s.io);
+  check_export_cancelled();
   check(s.io->error, "Flush output");
   if (!s.stdout_output) {
-    if (fsync(s.fd) != 0)
+    const int sync_result = fsync(s.fd);
+    // Finalization may take time after the last input frame. Check again
+    // immediately before publication; unwinding removes only the staged file.
+    check_export_cancelled();
+    if (sync_result != 0)
       throw std::runtime_error("Cannot sync output");
+    if (!s.output_directory_unchanged())
+      throw std::runtime_error("output directory changed; export cancelled");
+    if (!s.staged_name_is_ours())
+      throw std::runtime_error("output staging file changed; export cancelled");
+    check_export_cancelled();
+    const auto name = s.destination.filename();
     if (s.overwrite) {
-      if (rename(s.temp.c_str(), s.destination.c_str()) != 0)
+      if (renameat(s.parent_fd, s.temp.c_str(), s.parent_fd, name.c_str()) != 0)
         throw std::runtime_error("Cannot commit output");
+      s.temp.clear();
     } else {
-      if (link(s.temp.c_str(), s.destination.c_str()) != 0)
+      // Link the original synchronized file descriptor, not a pathname
+      // that could identify a different inode at the instant of publication.
+      const std::string source = "/proc/self/fd/" + std::to_string(s.fd);
+      if (linkat(AT_FDCWD, source.c_str(), s.parent_fd, name.c_str(), AT_SYMLINK_FOLLOW) != 0)
         throw std::runtime_error("Output appeared during processing; refusing overwrite");
-      unlink(s.temp.c_str());
+      s.remove_owned_stage();
     }
-    s.temp.clear();
   }
   s.finished = true;
 }
-void process_file(const std::string &input, const std::string &output, const Config &c) {
+void process_file(const std::string &input, const std::string &output, const Config &c,
+                  bool privacy_audit, std::unique_ptr<Detector> detector) {
+  if (!c.redaction_regions.empty() && output == "-")
+    throw std::runtime_error("--redact-region requires a file output for atomic failure");
+  if (privacy_audit && output == "-")
+    throw std::runtime_error(
+        "--privacy-audit requires file output; stdout carries the JSON report");
   if (input != "-" && output != "-" && std::filesystem::exists(output) &&
       std::filesystem::equivalent(input, output))
     throw std::runtime_error("Input and output must be different files");
-  Pipeline pipeline(c);
+  Pipeline pipeline(c, std::move(detector));
   Reader reader(input, c);
   Writer writer(output, reader, c);
   if (c.verbose)
     std::cerr << "Detector: YuNet / " << pipeline.backend()
               << "; decode: CPU; effects: CPU; encoder: " << writer.codec() << '\n';
   VideoFrame f;
-  uint64_t frames = 0;
+  uint64_t frames = 0, uncertain = 0, full = 0, regional = 0;
   auto start = std::chrono::steady_clock::now();
   while (reader.next(f, [&](auto *p) { writer.audio(p); })) {
-    pipeline.process(f.image);
+    const auto metrics = pipeline.process(f.image);
+    // Apply after all tracking/debug rendering so nothing restores pixels here.
+    apply_fixed_redactions(f.image, c.redaction_regions);
+    check_export_cancelled();
     writer.video(f);
     frames++;
+    if (privacy_audit) {
+      uncertain += metrics.unsafe;
+      full += metrics.safety_coverage == SafetyCoverage::FullFrame;
+      regional += metrics.safety_coverage == SafetyCoverage::Region;
+    }
   }
-  if (interrupted)
-    throw std::runtime_error("Interrupted; partial file removed");
+  check_export_cancelled();
   if (frames == 0)
     throw std::runtime_error("No decodable frames; output cancelled");
   writer.finish();
+  if (privacy_audit) {
+    std::cout << "{\"schema_version\":3,\"frames_processed\":" << frames
+              << ",\"tracking_uncertain_frames\":" << uncertain
+              << ",\"failsafe_enabled\":" << (c.privacy_failsafe ? "true" : "false")
+              << ",\"failsafe_frames\":" << full + regional
+              << ",\"full_frame_censor_frames\":" << full
+              << ",\"regional_censor_frames\":" << regional
+              << ",\"debug_overlay_enabled\":" << (c.debug ? "true" : "false")
+              << ",\"audio_policy\":\"" << c.audio << '"' << ",\"metadata_policy\":\"" << c.metadata
+              << '"' << ",\"output_audio_streams\":" << writer.audio_streams()
+              << ",\"disclaimer\":\"Counts describe pipeline decisions, not verified anonymity. "
+                 "Faces can be missed; copied audio is not anonymized.\"}\n"
+              << std::flush;
+    if (!std::cout)
+      throw std::runtime_error(
+          "Video export completed, but the privacy audit could not be written");
+  }
   if (!c.quiet) {
     double seconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();

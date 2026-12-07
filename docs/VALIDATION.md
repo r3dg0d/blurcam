@@ -118,11 +118,50 @@ Nix packaging; no standalone GPL-linked binary bundle is uploaded.
 Known limits: CPU decode/tracking/effects, optional unvalidated CUDA DNN build path,
 no NVDEC/zero-copy or TensorRT/ONNX Runtime backend, no PipeWire-native source/screen
 portal, no face/head segmentation, no reconnect, no subtitles/attachments/chapters,
-8-bit SDR conversion, rotated input rejection, no network streaming, no real-world
+8-bit SDR conversion, a static right-angle display-matrix subset, no network streaming, no real-world
 accuracy evaluation. Architecture/docs deliberately distinguish these from implemented
 features. x86_64 is tested; aarch64 is a flake target but not tested locally.
 
 Next improvements: detector accuracy/occlusion corpus, GPU surface abstraction and
 CUDA effects, validated CUDA detector packages, shared optical-flow pyramids with
 landmark/scale fitting, crash-safe loopback timeout verification, camera reconnect,
-color/HDR/rotation handling, deeper codec/container coverage and ARM hardware testing.
+color/HDR and wider orientation handling, deeper codec/container coverage and ARM hardware testing.
+
+### Selected-face release regression (Project Renaissance)
+
+The model-enabled integration suite encodes the public-domain NASA astronaut
+fixture, processes it twice, and decodes both lossless outputs. The all-face
+control must have nonblack output after detection recovery. With an absent
+explicit ID and last-known-region fail-safe, every output pixel must be black.
+The integration suite fails this check on the original implementation.
+
+The standalone Quickshell configuration also starts under Qt's offscreen
+backend without opening a camera. This checks configuration loading, not
+interactive desktop or live camera behavior.
+
+### Paced replay shutdown regression
+
+The model-enabled integration suite also replays a synthetic 32×32 red video
+with six seconds between frames into the raw virtual-camera stdout sink. After
+receiving a nonblack frame, it sends SIGTERM and requires a single terminal black
+frame and a successful process exit within two seconds. Before the stop-aware
+pacing fix, the process exceeded that bound while waiting for the next frame.
+This does not verify interruption of a physical device, behavior on a blocked
+output, or retention by a real v4l2loopback consumer.
+
+### Detected decode corruption
+
+The file decoder asks FFmpeg to check available checksums and report decode
+errors rather than conceal them. BlurCam also rejects video packets or frames
+FFmpeg marks corrupt, and errors reported only through the active decoder's
+logging callback. With a synthetic FFV1 clip whose seventh packet is
+altered, the previous release logged a slice checksum mismatch but exited
+successfully and published ten frames. The integration fixture now requires
+failed export without publishing a partial regular file (even when replacing
+an existing output) and failed paced replay with a terminal black frame in its
+raw stdout output.
+
+Not all formats or codecs expose a checksum, and some truncated inputs look
+like ordinary EOF. This is not a complete damage detector. Bytes already sent
+to a stream cannot be withdrawn. This test does not cover physical cameras,
+consumer-side buffering or a failing device sink.

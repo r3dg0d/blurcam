@@ -10,9 +10,11 @@ No telemetry or cloud processing. Only explicit model installation uses the netw
 .SH COMMANDS
 .TP
 .B file INPUT OUTPUT
-Process MP4, MKV or WebM. INPUT may be stdin (-). OUTPUT may also be supplied
-with -o. Stdout (-) produces streaming MKV. Copies compatible audio and preserves
-video timestamps. Incompatible audio fails instead of being silently dropped.
+Process a standalone MP4-family, MKV or WebM container. Playlists and external
+MP4 track references are not followed. INPUT may be stdin (-). OUTPUT may also be supplied
+with -o. Stdout (-) produces streaming MKV. Preserves video timestamps and normally
+copies compatible audio. Incompatible audio fails unless dropping is explicitly selected
+or set by the max-privacy preset.
 .TP
 .B preview
 Display the filtered webcam in an SDL window.
@@ -94,8 +96,29 @@ Effect RNG seed and RGBA overlay image.
 .B --codec auto|h264|h265|vp9|av1|ffv1|h264_nvenc|hevc_nvenc|av1_nvenc
 File encoder. Auto selects software H.264 or VP9 for WebM.
 .TP
+.B --audio copy|drop
+Copy source audio unchanged, or exclude all audio streams. Ordinary exports default to
+copy; max-privacy defaults to drop. The explicit flag takes precedence.
+.TP
+.B --metadata copy|drop
+Copy source container and copied audio-stream tags, or omit those source tags.
+Ordinary exports default to copy; max-privacy defaults to drop.
+Generated technical tags can remain. This is not media anonymization.
+.TP
+.B --redact-region X,Y,WIDTH,HEIGHT
+Paint a fixed black rectangle on every decoded frame, after all face effects and
+debug overlays. Repeat up to 32 times. Coordinates are zero-based pixels from
+the upper left of the upright frame. Standard quarter-turn display matrices
+are applied before masking. Outside-frame rectangles cancel the export.
+Requires a file output.
+.TP
 .B --overwrite
 Explicit atomic replacement of file output. Input and output must differ.
+.TP
+.B --privacy-audit
+After a successful file export, print aggregate privacy decisions as JSON to stdout.
+No paths, frames or track IDs are included. This is not proof of anonymization;
+copied audio is unchanged. Requires a file destination, not video on stdout.
 .TP
 .B --quiet, --verbose, --debug, --threads N
 Logs, backend details, visible debug annotations, worker count.

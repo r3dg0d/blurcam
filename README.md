@@ -98,12 +98,32 @@ with the installed package. Models live under `$XDG_DATA_HOME/blurcam/models` (d
 
 ### File output, audio and pipes
 
-MP4, MKV and WebM use native FFmpeg decoding, encoding and muxing. Original video frame
-PTS/durations and resolution are retained, including variable-rate input. Every compatible
-audio stream is packet-copied. Incompatible audio/container combinations fail with an
-explanation; choose MKV. Subtitles, chapters and attachments are not retained. Colors are
-converted to 8-bit BGR/YUV; HDR, high-bit-depth and color metadata preservation are not
-supported. Rotation-tagged inputs are rejected; normalize their orientation first.
+MP4, MKV and WebM use native FFmpeg decoding, encoding and muxing. File mode and
+paced file replay accept standalone MP4-family or Matroska/WebM containers.
+They refuse playlists and manifests (even with a video extension) and do not
+follow external MP4-family track references. Original video frame
+PTS/durations are retained, including variable-rate input. Ordinary exports
+default to `--audio copy`: audio packets are copied unchanged, so
+voices and other identifying sounds are not anonymized. With `--audio drop` the output
+contains no audio streams. This also allows export when the source audio codec is
+incompatible with the selected container. Copy mode fails rather than silently discarding incompatible audio or forwarding
+an audio packet the demuxer marked corrupt. File destinations are not published
+on such a failure; bytes already written to stdout cannot be withdrawn. Use `[output] audio = "drop"` in TOML to opt out by default.
+
+`--metadata drop` prevents copying source container tags and copied audio-stream tags.
+Ordinary exports still default to `--metadata copy`; set `[output] metadata = "drop"` in
+TOML to opt out. `--preset max-privacy` defaults to dropping audio and source tags.
+Both policies can be overridden independently by command-line options or a
+higher-precedence profile. Muxer-generated technical tags can remain, and dropping tags
+does not scrub identifying content in pixels or retained audio. Neither policy affects
+live raw-video output. Subtitles, chapters and attachments are not retained.
+Colors are converted to 8-bit BGR/YUV. HDR, high-bit-depth and color metadata
+preservation are unavailable. Standard display matrices for 90°, 180° and
+270° are baked into the pixels before detection and masking. Quarter-turns
+swap the decoded dimensions and invert a known sample aspect ratio. Manual
+masks are measured in upright pixels from the upper left, before player
+scaling. Normalize other transforms to pixels before importing. Mirrored,
+scaled, translated or changing display matrices cause the export to stop.
 
 `--codec auto` uses software H.264, or VP9 for WebM. Other choices: `h265`, `av1`, `ffv1`
 (lossless YUV444 MKV), `h264_nvenc`, `hevc_nvenc`, `av1_nvenc`. 4:2:0 encoding requires
@@ -116,8 +136,9 @@ cat input.mkv | blurcam file - -o private.mkv --preset max-privacy
 blurcam file input.mp4 -o - --preset max-privacy > private.mkv
 ```
 
-Stdout file output is streaming MKV. Stdin accepts formats that can be demuxed without
-seeking (MKV or suitable MP4); some MP4 files need seeking. Live `--output -` is **raw
+Stdout file output is streaming MKV. Stdin accepts these same containers when
+they can be demuxed without seeking (for example MKV or suitable MP4); some
+MP4 files need seeking. Live `--output -` is **raw
 BGR24**, with no header/audio, using the actual input dimensions; stderr carries logs.
 
 ```sh
@@ -150,7 +171,10 @@ plus fail-safe; `max-privacy` selects opaque face censoring plus fail-safe. Othe
 
 All faces are processed by default. `--faces largest` or a numeric stable tracking ID
 selects a subset; those options intentionally leave other people visible. IDs are session
-local and can change after occlusion. `--max-faces 32` caps detections; overflow triggers
+local and can change after occlusion. With fail-safe enabled, a numeric target
+without usable coverage blacks out the entire frame, even when another face is
+tracked or a regional fail-safe is configured. Recovery requires two successful
+detection confirmations of the requested ID. `--max-faces 32` caps detections; overflow triggers
 fail-safe when enabled. Five YuNet landmarks are available internally but are not a face
 segmentation mask. `--mask box` is the conservative default; ellipses leave box corners
 visible. `face` and `head` masks are deliberately rejected.
@@ -184,6 +208,27 @@ screening. No detector can establish that a frame contains no missed faces.
 Ctrl+C discards incomplete file outputs. Live shutdown sends a final black frame before
 closing loopback output, when writable. Abrupt power loss/process kill is outside this
 cleanup guarantee; configure loopback timeout for sensitive use.
+
+### Optional file export privacy summary
+
+```sh
+blurcam file input.mkv filtered.mkv --preset max-privacy --privacy-audit > audit.json
+```
+
+After the video is successfully finalized, `--privacy-audit` emits one JSON
+record on stdout. It contains aggregate processed, uncertain and fail-safe
+frame counts, including full-frame versus regional censoring, and flags for
+whether the fail-safe and debug overlay were enabled. Version 3 includes the
+audio and source-tag policies and the number of audio streams in the export. It includes no input
+or output paths, frames, detections, timestamps, coordinates or track IDs.
+Counters describe the action taken before any optional debug annotation.
+If fail-safe is disabled, uncertain frames can still be counted but no
+fail-safe action is recorded.
+
+This report is not a privacy certification. Missed faces are not counted as
+misses, and copied audio is not anonymized. Review the rendered video before
+sharing it. The flag is incompatible with `-o -` because both would use stdout.
+Failed exports do not emit a successful audit record.
 
 ### Preview, latency and OBS
 
@@ -302,7 +347,7 @@ packages install these and `man blurcam`.
 * NVENC failure: check `nvidia-smi`, FFmpeg encoder availability and driver library paths.
 * Preview cannot open: check the Wayland/X11 session and SDL video backend; headless file
   processing needs no display.
-* Audio incompatible: use MKV or explicitly transcode audio before processing.
+* Audio incompatible: choose MKV, transcode first, or explicitly use `--audio drop`.
 * Face missed: review output, increase detector size/padding, lower confidence if appropriate,
   detect more often, and use opaque censoring/full-frame fail-safe. Accuracy depends on
   face scale, pose, motion, lighting and occlusion; there is no privacy guarantee.
